@@ -62,6 +62,18 @@ export const Shadow = {
     wakeManual: { input: wakeInput, output: wakeOutput },
   },
   events: {
+    // The result of an automatic command, shown to the person instead of written into the session.
+    notice: {
+      schema: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          message: { type: "string" },
+        },
+        required: ["sessionID", "message"],
+        additionalProperties: false,
+      },
+    },
     started: {
       schema: {
         type: "object",

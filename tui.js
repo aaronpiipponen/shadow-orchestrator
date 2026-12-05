@@ -20,10 +20,15 @@ const MANUAL_COMMANDS = [
   },
 ]
 
+// The session the terminal shows, if any.
+function shownSession(context) {
+  const route = context.ui.router.current()
+  return route?.type === "session" ? route.sessionID : undefined
+}
+
 // Read the message from a dialog and call the matching server method.
 async function runManual(context, definition) {
-  const route = context.ui.router.current()
-  const sessionID = route?.type === "session" ? route.sessionID : undefined
+  const sessionID = shownSession(context)
   const text = await context.ui.dialog.prompt({
     title: definition.dialog,
     placeholder: definition.placeholder,
@@ -32,7 +37,11 @@ async function runManual(context, definition) {
     context.ui.toast.show({ message: "No message entered. The command was cancelled." })
     return
   }
-  const request = { directory: context.location.directory, text }
+  // Send the call to the location of the session it is about. The terminal's own location may have
+  // no loaded server plugins yet, and a call there fails as unavailable.
+  const directory =
+    (sessionID && context.data.session.get(sessionID)?.location?.directory) || context.location.directory
+  const request = { directory, text }
   if (sessionID) request.sessionID = sessionID
   if (definition.method === "registerManual") {
     const selected = context.ui.model.current()
@@ -43,7 +52,7 @@ async function runManual(context, definition) {
     }
   }
   try {
-    const result = await context.client.rpc(Shadow)[definition.method](request)
+    const result = await context.client.rpc(Shadow)[definition.method](request, { location: { directory } })
     context.ui.toast.show({ message: result.message })
     if (result.sessionID) context.ui.router.navigate({ type: "session", sessionID: result.sessionID })
   } catch (error) {
@@ -73,6 +82,14 @@ export default {
       if (event.location?.directory && event.location.directory !== directory) return
       context.ui.router.navigate({ type: "session", sessionID })
     })
-    return () => stop()
+    // Only the terminal showing the session that ran the command shows its result.
+    const notices = context.client.rpc(Shadow).events.on("notice", (event) => {
+      const { sessionID, message } = event?.data ?? {}
+      if (sessionID && message && shownSession(context) === sessionID) context.ui.toast.show({ message })
+    })
+    return () => {
+      stop()
+      notices()
+    }
   },
 }

@@ -4,7 +4,7 @@
 // one prompt per wake. Configuration loads from config.json and reloads when the file changes.
 
 import { execFile } from "node:child_process"
-import { appendFileSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs"
+import { appendFileSync, readFileSync, watch } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -17,6 +17,7 @@ const git = promisify(execFile)
 const RELOAD_DEBOUNCE = 150
 const STATE_KEY = Symbol.for("opencode.shadow-orchestrator.state")
 const PROMPT_METADATA = { shadowOrchestrator: true }
+const WORKING_METADATA = { shadowWorkingSession: true }
 
 // Expand a leading tilde to the home directory and resolve a relative path against the config.
 function resolveDirectory(value, base) {
@@ -83,7 +84,7 @@ function loadConfig(file) {
 
   const base = path.dirname(file)
   return {
-    logFile: raw.logFile === undefined ? undefined : path.resolve(base, raw.logFile),
+    logFile: raw.logFile === undefined ? undefined : resolveDirectory(raw.logFile, base),
     initialMessage: raw.default.initial_message,
     wakeMessage: raw.default.wake_message,
     entries: [...entries].map(([directory, entry]) => {
@@ -122,41 +123,6 @@ async function resolveWorkspace(directory) {
   return resolved
 }
 
-// Read the binding document, or undefined when the file does not exist.
-function readState(file) {
-  let text
-  try {
-    text = readFileSync(file, "utf8")
-  } catch (error) {
-    if (error.code === "ENOENT") return undefined
-    throw error
-  }
-  const raw = JSON.parse(text)
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error(`${file}: the state must be a JSON object`)
-  }
-  const bindings = {}
-  if (raw.bindings !== undefined) {
-    if (!raw.bindings || typeof raw.bindings !== "object" || Array.isArray(raw.bindings)) {
-      throw new Error(`${file}: "bindings" must be an object`)
-    }
-    for (const [key, value] of Object.entries(raw.bindings)) {
-      const sessionID = typeof value === "string" ? value : value?.sessionID
-      if (typeof sessionID !== "string" || !sessionID) continue
-      bindings[key] = { sessionID, registeredAt: value?.registeredAt }
-    }
-  }
-  return { bindings }
-}
-
-// Replace the state file in one step, so a reader never sees a partial document.
-function writeState(file, bindings) {
-  const document = { version: 1, bindings, updated: new Date().toISOString() }
-  const temporary = `${file}.tmp`
-  writeFileSync(temporary, `${JSON.stringify(document, null, 2)}\n`)
-  renameSync(temporary, file)
-}
-
 export default {
   id: "shadow-orchestrator",
   async setup(ctx) {
@@ -166,7 +132,6 @@ export default {
     const shared = (globalThis[STATE_KEY] ??= {})
     const configs = (shared.configs ??= new Map())
     const watchers = (shared.watchers ??= new Map())
-    const states = (shared.states ??= new Map())
 
     if (!configs.has(file)) configs.set(file, loadConfig(file))
     const current = () => configs.get(file)
@@ -182,34 +147,30 @@ export default {
       }
     }
 
-    const stateFile = path.join(path.dirname(file), "state.json")
-    const state = states.get(stateFile) ?? { bindings: {} }
-    states.set(stateFile, state)
-
-    // The state file is authoritative, so another OpenCode instance sees each registration.
-    const refresh = () => {
-      try {
-        const disk = readState(stateFile)
-        if (disk) state.bindings = disk.bindings
-      } catch (error) {
-        log(`state file could not be read, keeping the bindings in memory: ${error}`)
-      }
+    // The bindings live in the plugin's storage, which every location of the service shares. A file
+    // beside the plugin would sit in the directory OpenCode watches, and each write would reload
+    // every plugin.
+    const bindingKey = (workspaceKey) => `binding/${workspaceKey}`
+    const readBinding = async (workspaceKey) => {
+      const value = await ctx.storage.get(bindingKey(workspaceKey))
+      return typeof value?.sessionID === "string" ? value : undefined
     }
+    const bind = (workspaceKey, sessionID) =>
+      ctx.storage.set(bindingKey(workspaceKey), { sessionID, registeredAt: new Date().toISOString() })
+    const unbind = (workspaceKey) => ctx.storage.remove(bindingKey(workspaceKey))
 
-    const persist = () => {
-      try {
-        writeState(stateFile, state.bindings)
-      } catch (error) {
-        log(`state file could not be written: ${error}`)
+    // The result goes to the person as a terminal notice. Written into the working session, it
+    // stayed in that session's context and made it take the orchestrator's role after a compaction.
+    let rpcRegistration
+    const report = async (sessionID, message) => {
+      if (!rpcRegistration?.events?.emit) {
+        log(`no terminal to show the result for ${sessionID}: ${message}`)
+        return
       }
-    }
-
-    const report = async (sessionID, text) => {
-      if (typeof ctx.session.synthetic !== "function") return
       try {
-        await ctx.session.synthetic({ sessionID, text, description: "shadow-orchestrator", resume: false })
+        await rpcRegistration.events.emit("notice", { sessionID, message })
       } catch (error) {
-        log(`synthetic report failed: ${error}`)
+        log(`notice failed: ${error}`)
       }
     }
 
@@ -217,14 +178,19 @@ export default {
       const info = await ctx.session.get({ sessionID })
       const directory = info?.location?.directory ?? ctx.location?.directory
       if (!directory) throw new Error("the session has no directory")
-      return { directory, model: info?.model }
+      return { directory, model: info?.model, metadata: info?.metadata }
+    }
+
+    // The session a registration runs in is the working session. It carries a marker, like the
+    // orchestrator's session, so another plugin can give it its own role.
+    const markWorking = async (sessionID, metadata) => {
+      await ctx.session.update({ sessionID, metadata: { ...(metadata ?? {}), ...WORKING_METADATA } })
     }
 
     const workspaceFor = async (sessionID) => resolveWorkspace((await sessionFor(sessionID)).directory)
 
     const messagesFor = (workspaceKey) => matchEntry(current(), workspaceKey)
 
-    let rpcRegistration
     const announce = async (sessionID) => {
       if (!rpcRegistration?.events?.emit) return
       try {
@@ -245,9 +211,7 @@ export default {
       })
       const sessionID = created?.id
       if (!sessionID) throw new Error("the orchestrator session was not created")
-      refresh()
-      state.bindings[workspaceKey] = { sessionID, registeredAt: new Date().toISOString() }
-      persist()
+      await bind(workspaceKey, sessionID)
       try {
         await ctx.session.prompt({ sessionID, text, metadata: PROMPT_METADATA })
       } catch (error) {
@@ -260,9 +224,8 @@ export default {
     }
 
     const wake = async (workspaceKey, text) => {
-      refresh()
-      const binding = state.bindings[workspaceKey]
-      if (!binding?.sessionID) {
+      const binding = await readBinding(workspaceKey)
+      if (!binding) {
         log(`no binding for ${workspaceKey}`)
         return `No shadow orchestrator is registered for ${workspaceKey}. Run /shadow-register from this workspace.`
       }
@@ -270,14 +233,12 @@ export default {
       try {
         target = await ctx.session.get({ sessionID: binding.sessionID })
       } catch (error) {
-        delete state.bindings[workspaceKey]
-        persist()
+        await unbind(workspaceKey)
         log(`cleared the binding for ${workspaceKey}: ${error}`)
         return `The shadow orchestrator for ${workspaceKey} is gone. Run /shadow-register from this workspace.`
       }
       if (target?.time?.archived) {
-        delete state.bindings[workspaceKey]
-        persist()
+        await unbind(workspaceKey)
         log(`cleared the archived binding for ${workspaceKey}`)
         return `The shadow orchestrator for ${workspaceKey} is archived. Run /shadow-register from this workspace.`
       }
@@ -308,6 +269,7 @@ export default {
         execute: guard(async ({ sessionID }) => {
           const target = await sessionFor(sessionID)
           const workspaceKey = await resolveWorkspace(target.directory)
+          await markWorking(sessionID, target.metadata)
           const result = await start(
             { directory: target.directory, workspaceKey, model: target.model },
             messagesFor(workspaceKey).initialMessage,
@@ -338,6 +300,7 @@ export default {
           const target = sessionID ? await sessionFor(sessionID) : { directory, model }
           if (!target.directory) throw new Error("the request has no session or directory")
           const workspaceKey = await resolveWorkspace(target.directory)
+          if (sessionID) await markWorking(sessionID, target.metadata)
           return await start(
             { directory: target.directory, workspaceKey, model: target.model ?? model },
             message,

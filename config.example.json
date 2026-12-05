@@ -1,5 +1,5 @@
 {
-  "logFile": "shadow-orchestrator.log",
+  "logFile": "~/.local/state/opencode/shadow-orchestrator.log",
   "default": {
     "initial_message": "You are the Shadow Orchestrator for this workspace. Your assigned step is to inspect the workspace, verify that the work is complete, and record every remaining task. Stay silent until you receive a wake message. On each wake, execute the assigned step and report the verification result and the remaining tasks.",
     "wake_message": "Shadow orchestrator wake. Execute your assigned step."

@@ -38,6 +38,8 @@ function tempDir(prefix = "so-") {
 }
 
 let previousCleanup
+// The plugin storage the service shares between locations and processes.
+let storage = new Map()
 
 async function mount(settings, opts = {}) {
   if (previousCleanup) {
@@ -45,6 +47,8 @@ async function mount(settings, opts = {}) {
     previousCleanup = undefined
   }
   if (!opts.keepState) delete globalThis[STATE]
+  // A restart keeps the durable storage. Only a mount with a fresh config starts empty.
+  if (!opts.file) storage = new Map()
   const file = opts.file ?? path.join(tempDir(), "config.json")
   if (!opts.file) writeFileSync(file, JSON.stringify(settings))
   const workspace = opts.workspace ?? path.dirname(file)
@@ -52,11 +56,17 @@ async function mount(settings, opts = {}) {
     ["s1", { location: { directory: workspace }, model: { providerID: "provider", id: "model" }, time: {} }],
     ["s2", { location: { directory: workspace }, model: { providerID: "provider", id: "model" }, time: {} }],
   ])
-  const calls = { prompt: [], synthetic: [], create: [], events: [] }
+  const calls = { prompt: [], create: [], events: [] }
   const commands = new Map()
   const rpcMethods = new Map()
   let createdCount = 0
+  const store = storage
   const ctx = {
+    storage: {
+      get: async (key) => store.get(key),
+      set: async (key, value) => store.set(key, value),
+      remove: async (key) => store.delete(key),
+    },
     options: { config: file },
     location: { directory: workspace },
     session: {
@@ -84,8 +94,8 @@ async function mount(settings, opts = {}) {
       prompt: async (input) => {
         calls.prompt.push(input)
       },
-      synthetic: async (input) => {
-        calls.synthetic.push(input)
+      update: async ({ sessionID, metadata }) => {
+        sessions.get(sessionID).metadata = metadata
       },
     },
     command: {
@@ -131,13 +141,21 @@ async function mount(settings, opts = {}) {
     rpcMethods,
     run,
     callRpc,
-    stateFile: path.join(path.dirname(file), "state.json"),
+    store,
     logFile: path.join(path.dirname(file), "shadow.log"),
   }
 }
 
+// The last result an automatic command showed in the terminal.
+function noticeOf(m) {
+  return m.calls.events.filter((event) => event.name === "notice").at(-1)?.data
+}
+
+// The bindings in the plugin storage, by workspace.
 function stateOf(m) {
-  return JSON.parse(readFileSync(m.stateFile, "utf8"))
+  const bindings = {}
+  for (const [key, value] of m.store) if (key.startsWith("binding/")) bindings[key.slice("binding/".length)] = value
+  return { bindings }
 }
 
 function logOf(m) {
@@ -194,13 +212,14 @@ for (const [name, settings] of [
     m.calls.prompt[0]?.sessionID === "ses_new_1" && m.calls.prompt[0]?.text === "DEFAULT INITIAL",
   )
   check(
-    "register reports the started session to the invoking session",
-    m.calls.synthetic.at(-1)?.sessionID === "s1" && m.calls.synthetic.at(-1)?.text.includes("ses_new_1"),
+    "register shows the started session to the invoking session's terminal",
+    noticeOf(m)?.sessionID === "s1" && noticeOf(m)?.message.includes("ses_new_1"),
   )
   check(
     "register announces the started session",
-    m.calls.events.at(-1)?.name === "started" && m.calls.events.at(-1)?.data?.sessionID === "ses_new_1",
+    m.calls.events.some((event) => event.name === "started" && event.data?.sessionID === "ses_new_1"),
   )
+  check("register marks the invoking session as the working session", m.sessions.get("s1").metadata?.shadowWorkingSession === true)
 }
 
 {
@@ -349,7 +368,7 @@ for (const [name, settings] of [
   check("wake targets the started orchestrator", m.calls.prompt[0]?.sessionID === "ses_new_1")
   check("wake marks the injected prompt", m.calls.prompt[0]?.metadata?.shadowOrchestrator === true)
   check("wake leaves the invoking session without a prompt", m.calls.prompt.every((call) => call.sessionID === "ses_new_1"))
-  check("wake reports to the invoking session", m.calls.synthetic.at(-1)?.sessionID === "s2")
+  check("wake reports to the invoking session's terminal", noticeOf(m)?.sessionID === "s2")
 }
 
 {
@@ -374,8 +393,8 @@ for (const [name, settings] of [
   const m = await mount(config())
   await m.run("shadow-wake", "s1")
   check("a wake without a binding sends no prompt", m.calls.prompt.length === 0)
-  check("a wake without a binding names the workspace", m.calls.synthetic.at(-1)?.text.includes(path.resolve(m.workspace)))
-  check("a wake without a binding asks for a registration", m.calls.synthetic.at(-1)?.text.includes("/shadow-register"))
+  check("a wake without a binding names the workspace", noticeOf(m)?.message.includes(path.resolve(m.workspace)))
+  check("a wake without a binding asks for a registration", noticeOf(m)?.message.includes("/shadow-register"))
 }
 
 {
@@ -386,7 +405,7 @@ for (const [name, settings] of [
   await m.run("shadow-wake", "s2")
   check("a stale target sends no wake prompt", m.calls.prompt.length === 0)
   check("a stale target clears the binding", stateOf(m).bindings[path.resolve(m.workspace)] === undefined)
-  check("a stale target asks for a registration", m.calls.synthetic.at(-1)?.text.includes("/shadow-register"))
+  check("a stale target asks for a registration", noticeOf(m)?.message.includes("/shadow-register"))
 }
 
 {
@@ -397,7 +416,7 @@ for (const [name, settings] of [
   await m.run("shadow-wake", "s2")
   check("an archived target sends no wake prompt", m.calls.prompt.length === 0)
   check("an archived target clears the binding", stateOf(m).bindings[path.resolve(m.workspace)] === undefined)
-  check("an archived target reports the archive", m.calls.synthetic.at(-1)?.text.includes("archived"))
+  check("an archived target reports the archive", noticeOf(m)?.message.includes("archived"))
 }
 
 {

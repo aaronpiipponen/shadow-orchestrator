@@ -38,7 +38,8 @@ that was just finished and records any cleanup tasks.
 workspace. A workspace is the git root of the current directory, or the directory itself outside a
 repository. Each workspace has one binding, so registering again replaces it. The new session gets
 the configured initial message and the model of the session you ran the command from, then waits for
-a wake.
+a wake. The session you ran the command from is the working session, and it receives the metadata
+`shadowWorkingSession: true`.
 
 `/shadow-register-manual` does the same, but you type the initial message in a dialog instead of
 using the configured one, and the new session uses the model selected in the terminal UI. The
@@ -49,10 +50,12 @@ terminal UI then opens the new session.
 ### Wake
 
 `/shadow-wake` sends the configured wake message to the bound orchestrator session. The orchestrator
-answers on its own model, agent and variant. The working session does not run a turn. The result
-appears as a notice in the working session.
+answers on its own model, agent and variant. The working session does not run a turn, and nothing is
+written into it. The result of `/shadow-register` and `/shadow-wake` appears as a toast in the
+terminal that shows the working session.
 
 `/shadow-wake-manual` sends a message you type in a dialog instead, and shows the result as a toast.
+The manual commands send their call to the location of the session the terminal shows.
 
 ![The wake dialog titled Wake the shadow orchestrator, with an empty message field and the hints submit enter and esc](/assets/shadow-wake-manual.png)
 
@@ -71,11 +74,13 @@ archived, the wake also clears the binding first. An empty dialog cancels the co
 The initial and wake messages come from `config.json`, and a repository can have its own. The
 messages for a UI project can differ from the messages for a library.
 
-### Bindings shared between processes
+### Bindings shared between locations
 
-The bindings are stored in `state.json` next to the configuration file, so separate OpenCode
-processes see the same registrations. The sessions and the prompts the plugin sends carry the
-metadata `shadowOrchestrator: true`, so another plugin can recognize them.
+The bindings are stored in the plugin's OpenCode storage, so every location of the service and every
+restart sees the same registrations. Nothing is written into the plugin's directory, which OpenCode
+watches for changes. The orchestrator sessions and the prompts the plugin sends carry
+the metadata `shadowOrchestrator: true`, and the working session carries `shadowWorkingSession: true`,
+so another plugin can recognize both.
 
 ### Edit without restarting
 
@@ -118,7 +123,7 @@ tests, which use a mock plugin context and need no network.
 
 | Key | Type | Meaning |
 |---|---|---|
-| `logFile` | string | Optional. Log file path, relative to the configuration file. |
+| `logFile` | string | Optional. Log file path. It can start with `~`, and a relative path is resolved against the configuration directory. Keep it outside the plugin's directory: OpenCode reloads a plugin when a file in its directory changes. |
 | `default.initial_message` | string | Required. Sent to a new orchestrator session. |
 | `default.wake_message` | string | Required. Sent to the orchestrator on a wake. |
 | `repositories` | object | Optional. Maps a directory to its own messages. |
@@ -131,7 +136,7 @@ by whole path segments.
 
 ```json
 {
-  "logFile": "shadow-orchestrator.log",
+  "logFile": "~/.local/state/opencode/shadow-orchestrator.log",
   "default": {
     "initial_message": "You are the Shadow Orchestrator for this workspace. Stay silent until you receive a wake message.",
     "wake_message": "Shadow orchestrator wake. Execute your assigned step."
@@ -148,8 +153,8 @@ by whole path segments.
 
 ## Limits
 
-- The manual commands come from the terminal UI part. A client without it shows only the two
-  automatic commands.
+- The manual commands and the result toasts come from the terminal UI part. A client without it
+  shows only the two automatic commands, and their results go to `logFile`.
 - Every wake starts a model run on the orchestrator's model, which costs tokens.
 - Registering again does not close the previous orchestrator session. It only replaces the binding.
 - An invalid configuration file at startup stops the plugin from loading.
