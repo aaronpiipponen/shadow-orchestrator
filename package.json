@@ -1,6 +1,6 @@
 {
   "name": "shadow-orchestrator",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Two-session shadow orchestrator message router for OpenCode v2",
   "keywords": [
     "opencode",
