@@ -155,8 +155,12 @@ export default {
       const value = await ctx.storage.get(bindingKey(workspaceKey))
       return typeof value?.sessionID === "string" ? value : undefined
     }
-    const bind = (workspaceKey, sessionID) =>
-      ctx.storage.set(bindingKey(workspaceKey), { sessionID, registeredAt: new Date().toISOString() })
+    const bind = (workspaceKey, sessionID, workingSessionID) =>
+      ctx.storage.set(bindingKey(workspaceKey), {
+        sessionID,
+        ...(workingSessionID ? { workingSessionID } : {}),
+        registeredAt: new Date().toISOString(),
+      })
     const unbind = (workspaceKey) => ctx.storage.remove(bindingKey(workspaceKey))
 
     // The result goes to the person as a terminal notice. Written into the working session, it
@@ -187,6 +191,22 @@ export default {
       await ctx.session.update({ sessionID, metadata: { ...(metadata ?? {}), ...WORKING_METADATA } })
     }
 
+    // A registration replaces the workspace binding, so the session that registered before it is an
+    // ordinary chat again. The workflow plugin reads the marker as a role, so removing it clears that
+    // role. Every other metadata key stays.
+    const unmarkWorking = async (sessionID) => {
+      let info
+      try {
+        info = await ctx.session.get({ sessionID })
+      } catch (error) {
+        log(`previous working session ${sessionID} is gone: ${error}`)
+        return
+      }
+      const metadata = { ...(info?.metadata ?? {}) }
+      delete metadata.shadowWorkingSession
+      await ctx.session.update({ sessionID, metadata })
+    }
+
     const workspaceFor = async (sessionID) => resolveWorkspace((await sessionFor(sessionID)).directory)
 
     const messagesFor = (workspaceKey) => matchEntry(current(), workspaceKey)
@@ -200,7 +220,7 @@ export default {
       }
     }
 
-    const start = async ({ directory, workspaceKey, model }, text, notify = false) => {
+    const start = async ({ directory, workspaceKey, model, workingSessionID }, text, notify = false) => {
       // The session carries the same marker as its prompts, so another plugin can tell a shadow
       // orchestrator's session apart and refuse to give it a second role.
       const created = await ctx.session.create({
@@ -211,7 +231,11 @@ export default {
       })
       const sessionID = created?.id
       if (!sessionID) throw new Error("the orchestrator session was not created")
-      await bind(workspaceKey, sessionID)
+      const previous = await readBinding(workspaceKey)
+      await bind(workspaceKey, sessionID, workingSessionID)
+      if (previous?.workingSessionID && previous.workingSessionID !== workingSessionID) {
+        await unmarkWorking(previous.workingSessionID)
+      }
       try {
         await ctx.session.prompt({ sessionID, text, metadata: PROMPT_METADATA })
       } catch (error) {
@@ -271,7 +295,7 @@ export default {
           const workspaceKey = await resolveWorkspace(target.directory)
           await markWorking(sessionID, target.metadata)
           const result = await start(
-            { directory: target.directory, workspaceKey, model: target.model },
+            { directory: target.directory, workspaceKey, model: target.model, workingSessionID: sessionID },
             messagesFor(workspaceKey).initialMessage,
             true,
           )
@@ -302,7 +326,7 @@ export default {
           const workspaceKey = await resolveWorkspace(target.directory)
           if (sessionID) await markWorking(sessionID, target.metadata)
           return await start(
-            { directory: target.directory, workspaceKey, model: target.model ?? model },
+            { directory: target.directory, workspaceKey, model: target.model ?? model, workingSessionID: sessionID },
             message,
           )
         } catch (error) {

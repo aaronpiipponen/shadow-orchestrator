@@ -309,11 +309,19 @@ for (const [name, settings] of [
 
 {
   const m = await mount(config())
+  m.sessions.get("s1").metadata = { kept: "value" }
   await m.run("shadow-register", "s1")
-  await m.run("shadow-register", "s1")
+  await m.run("shadow-register", "s2")
   const bindings = stateOf(m).bindings
-  check("a second registration replaces the workspace binding", bindings[path.resolve(m.workspace)]?.sessionID === "ses_new_2")
+  const binding = bindings[path.resolve(m.workspace)]
+  check("a second registration replaces the workspace binding", binding?.sessionID === "ses_new_2")
   check("a workspace keeps one binding", Object.keys(bindings).length === 1)
+  check("a binding records the working session", binding?.workingSessionID === "s2")
+  check(
+    "a second registration clears the previous working session's marker",
+    m.sessions.get("s1").metadata?.shadowWorkingSession === undefined && m.sessions.get("s1").metadata?.kept === "value",
+  )
+  check("a second registration marks the new working session", m.sessions.get("s2").metadata?.shadowWorkingSession === true)
 }
 
 {
